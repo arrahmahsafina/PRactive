@@ -5,14 +5,74 @@ import { AuthUser, MenteeStage } from '../types';
 import { MentorAvatar } from './MentorAvatar';
 
 interface LoginViewProps {
-  onAuthSuccess: (payload: { token: string; user: AuthUser }) => void;
+  onAuthSuccess: (user: AuthUser) => void;
 }
+
+interface StoredLocalAccount {
+  id: string;
+  name: string;
+  email: string;
+  stage: MenteeStage;
+  passwordDigest: string;
+}
+
+const ACCOUNTS_STORAGE_KEY = 'practive_accounts_v1';
 
 const MENTEE_STAGES: MenteeStage[] = [
   'Mahasiswa Komunikasi',
   'Fresh Graduate',
   'Praktisi Junior',
 ];
+
+async function digestPassword(password: string, email: string): Promise<string> {
+  const input = `${email.toLowerCase()}::${password}`;
+  if (typeof window !== 'undefined' && window.crypto?.subtle) {
+    const encoded = new TextEncoder().encode(input);
+    const hashBuffer = await window.crypto.subtle.digest('SHA-256', encoded);
+    return Array.from(new Uint8Array(hashBuffer))
+      .map((b) => b.toString(16).padStart(2, '0'))
+      .join('');
+  }
+  // Deterministic fallback when SubtleCrypto is unavailable
+  let acc = 2166136261;
+  for (let i = 0; i < input.length; i += 1) {
+    acc ^= input.charCodeAt(i);
+    acc = Math.imul(acc, 16777619);
+  }
+  return (acc >>> 0).toString(16);
+}
+
+function loadLocalAccounts(): StoredLocalAccount[] {
+  try {
+    const raw = localStorage.getItem(ACCOUNTS_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+function saveLocalAccounts(accounts: StoredLocalAccount[]): void {
+  try {
+    localStorage.setItem(ACCOUNTS_STORAGE_KEY, JSON.stringify(accounts));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+function deriveNameFromEmail(email: string): string {
+  const localPart = email.split('@')[0] || 'Mentee PRactive';
+  const words = localPart
+    .replace(/[._-]+/g, ' ')
+    .trim()
+    .split(/\s+/)
+    .filter(Boolean);
+  if (words.length === 0) return 'Mentee PRactive';
+  return words
+    .map((w) => w.charAt(0).toUpperCase() + w.slice(1).toLowerCase())
+    .join(' ');
+}
 
 export function LoginView({ onAuthSuccess }: LoginViewProps) {
   const [mode, setMode] = useState<'login' | 'register'>('login');
@@ -22,7 +82,6 @@ export function LoginView({ onAuthSuccess }: LoginViewProps) {
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
-  const [isGuestLoading, setIsGuestLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
 
   const handleSubmit = async (e: FormEvent) => {
@@ -30,8 +89,13 @@ export function LoginView({ onAuthSuccess }: LoginViewProps) {
     setErrorMsg('');
 
     const trimmedEmail = email.trim().toLowerCase();
-    if (!trimmedEmail || !password) {
-      setErrorMsg('Lengkapi email dan kata sandi terlebih dahulu.');
+    const isValidEmail = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trimmedEmail);
+    if (!isValidEmail) {
+      setErrorMsg('Masukkan format email yang valid.');
+      return;
+    }
+    if (!password) {
+      setErrorMsg('Masukkan kata sandi terlebih dahulu.');
       return;
     }
 
@@ -41,68 +105,87 @@ export function LoginView({ onAuthSuccess }: LoginViewProps) {
         return;
       }
       if (password.length < 8) {
-        setErrorMsg('Kata sandi minimal 8 karakter untuk keamanan akun.');
+        setErrorMsg('Kata sandi minimal 8 karakter.');
         return;
       }
     }
 
     setIsSubmitting(true);
     try {
-      const endpoint = mode === 'login' ? '/api/auth/login' : '/api/auth/register';
-      const payload =
-        mode === 'login'
-          ? { email: trimmedEmail, password }
-          : { name: name.trim(), email: trimmedEmail, stage, password };
+      const accounts = loadLocalAccounts();
+      const digest = await digestPassword(password, trimmedEmail);
 
-      const res = await fetch(endpoint, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
-      });
+      if (mode === 'register') {
+        const alreadyExists = accounts.some((acc) => acc.email === trimmedEmail);
+        if (alreadyExists) {
+          setErrorMsg('Email tersebut sudah terdaftar di perangkat ini. Silakan gunakan tab Masuk.');
+          return;
+        }
 
-      const data = (await res.json()) as {
-        token?: string;
-        user?: AuthUser;
-        error?: string;
-      };
-
-      if (!res.ok || !data.token || !data.user) {
-        setErrorMsg(data.error || 'Gagal memproses autentikasi. Silakan coba lagi.');
+        const newAccount: StoredLocalAccount = {
+          id: `usr-${Date.now()}`,
+          name: name.trim(),
+          email: trimmedEmail,
+          stage,
+          passwordDigest: digest,
+        };
+        saveLocalAccounts([...accounts, newAccount]);
+        onAuthSuccess({
+          id: newAccount.id,
+          name: newAccount.name,
+          email: newAccount.email,
+          stage: newAccount.stage,
+          role: 'member',
+        });
         return;
       }
 
-      onAuthSuccess({ token: data.token, user: data.user });
-    } catch {
-      setErrorMsg('Tidak dapat terhubung ke server. Coba muat ulang halaman.');
+      // Login mode: match saved local account or create local session seamlessly
+      const existing = accounts.find((acc) => acc.email === trimmedEmail);
+      if (existing) {
+        if (existing.passwordDigest !== digest) {
+          setErrorMsg('Kata sandi tidak sesuai untuk email tersebut.');
+          return;
+        }
+        onAuthSuccess({
+          id: existing.id,
+          name: existing.name,
+          email: existing.email,
+          stage: existing.stage,
+          role: 'member',
+        });
+        return;
+      }
+
+      const quickAccount: StoredLocalAccount = {
+        id: `usr-${Date.now()}`,
+        name: deriveNameFromEmail(trimmedEmail),
+        email: trimmedEmail,
+        stage: 'Mahasiswa Komunikasi',
+        passwordDigest: digest,
+      };
+      saveLocalAccounts([...accounts, quickAccount]);
+      onAuthSuccess({
+        id: quickAccount.id,
+        name: quickAccount.name,
+        email: quickAccount.email,
+        stage: quickAccount.stage,
+        role: 'member',
+      });
     } finally {
       setIsSubmitting(false);
     }
   };
 
-  const handleGuestLogin = async () => {
+  const handleGuestLogin = () => {
     setErrorMsg('');
-    setIsGuestLoading(true);
-    try {
-      const res = await fetch('/api/auth/guest', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({}),
-      });
-      const data = (await res.json()) as {
-        token?: string;
-        user?: AuthUser;
-        error?: string;
-      };
-      if (!res.ok || !data.token || !data.user) {
-        setErrorMsg(data.error || 'Gagal memulai sesi preview.');
-        return;
-      }
-      onAuthSuccess({ token: data.token, user: data.user });
-    } catch {
-      setErrorMsg('Tidak dapat terhubung ke server preview.');
-    } finally {
-      setIsGuestLoading(false);
-    }
+    onAuthSuccess({
+      id: 'guest-preview',
+      name: 'Safina Arrahmah',
+      email: 'tamu@practive.id',
+      stage: 'Mahasiswa Komunikasi',
+      role: 'guest',
+    });
   };
 
   return (
@@ -345,7 +428,7 @@ export function LoginView({ onAuthSuccess }: LoginViewProps) {
 
               <button
                 type="submit"
-                disabled={isSubmitting || isGuestLoading}
+                disabled={isSubmitting}
                 className="w-full inline-flex items-center justify-center gap-2 rounded-lg bg-[#3B1C5A] px-5 py-3 text-sm font-semibold text-[#E6B44C] hover:bg-[#2C1444] disabled:opacity-60 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#3B1C5A] focus-visible:ring-offset-2"
               >
                 {isSubmitting
@@ -365,11 +448,11 @@ export function LoginView({ onAuthSuccess }: LoginViewProps) {
               <button
                 type="button"
                 onClick={handleGuestLogin}
-                disabled={isSubmitting || isGuestLoading}
+                disabled={isSubmitting}
                 className="mt-3 w-full inline-flex items-center justify-center gap-2 rounded-lg border border-[#3B1C5A]/25 bg-white px-4 py-2.5 text-xs font-semibold text-[#3B1C5A] hover:bg-[#C6B7E2]/35 disabled:opacity-60 transition-colors"
               >
                 <Sparkles className="h-3.5 w-3.5 text-[#3B1C5A]" aria-hidden="true" />
-                {isGuestLoading ? 'Menyiapkan sesi preview...' : 'Masuk Cepat sebagai Tamu (Preview)'}
+                Masuk Cepat sebagai Tamu (Preview)
               </button>
             </div>
           </section>

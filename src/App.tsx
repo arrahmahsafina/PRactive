@@ -35,15 +35,61 @@ import {
   SessionSummary,
 } from './types';
 
+const AUTH_USER_KEY = 'practive_current_user_v1';
+const SESSIONS_PREFIX = 'practive_sessions_v1_';
+
 type ActiveView = 'explore' | 'schedule' | 'summary' | 'feedback';
 
+function buildSeededSessionsForUser(user: AuthUser): BookingSession[] {
+  return INITIAL_SESSIONS.map((s) => ({
+    ...s,
+    menteeName: user.name,
+    menteeStage: user.stage,
+    review: s.review
+      ? {
+          ...s.review,
+          reviewerName: user.name,
+          reviewerStage: user.stage,
+        }
+      : undefined,
+  }));
+}
+
+function loadUserSessions(user: AuthUser): BookingSession[] {
+  try {
+    const raw = localStorage.getItem(`${SESSIONS_PREFIX}${user.id}`);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed) && parsed.length > 0) {
+        return parsed;
+      }
+    }
+  } catch {
+    // Fallback to seeded sessions
+  }
+  return buildSeededSessionsForUser(user);
+}
+
 export default function App() {
-  // Auth token & user stay strictly in React memory (never localStorage/sessionStorage)
-  const [authToken, setAuthToken] = useState<string | null>(null);
-  const [authUser, setAuthUser] = useState<AuthUser | null>(null);
+  const [authUser, setAuthUser] = useState<AuthUser | null>(() => {
+    try {
+      const saved = localStorage.getItem(AUTH_USER_KEY);
+      if (saved) {
+        const parsed = JSON.parse(saved) as AuthUser;
+        if (parsed && parsed.id && parsed.name && parsed.stage) {
+          return parsed;
+        }
+      }
+    } catch {
+      // Ignore storage errors
+    }
+    return null;
+  });
 
   const [activeView, setActiveView] = useState<ActiveView>('explore');
-  const [sessions, setSessions] = useState<BookingSession[]>(INITIAL_SESSIONS);
+  const [sessions, setSessions] = useState<BookingSession[]>(() =>
+    authUser ? loadUserSessions(authUser) : INITIAL_SESSIONS
+  );
 
   // Directory filters
   const [searchQuery, setSearchQuery] = useState('');
@@ -66,24 +112,13 @@ export default function App() {
   const searchInputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
-    if (!authToken) return;
-    let active = true;
-    fetch('/api/sessions', {
-      headers: { Authorization: `Bearer ${authToken}` },
-    })
-      .then((res) => (res.ok ? res.json() : null))
-      .then((data: { sessions?: BookingSession[] } | null) => {
-        if (active && data && Array.isArray(data.sessions)) {
-          setSessions(data.sessions);
-        }
-      })
-      .catch(() => {
-        // Keep current in-memory sessions if network fails
-      });
-    return () => {
-      active = false;
-    };
-  }, [authToken]);
+    if (!authUser) return;
+    try {
+      localStorage.setItem(`${SESSIONS_PREFIX}${authUser.id}`, JSON.stringify(sessions));
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, [authUser, sessions]);
 
   useEffect(() => {
     if (!toast) return;
@@ -91,15 +126,24 @@ export default function App() {
     return () => clearTimeout(timer);
   }, [toast]);
 
-  const handleAuthSuccess = ({ token, user }: { token: string; user: AuthUser }) => {
-    setAuthToken(token);
+  const handleAuthSuccess = (user: AuthUser) => {
+    try {
+      localStorage.setItem(AUTH_USER_KEY, JSON.stringify(user));
+    } catch {
+      // Ignore storage errors
+    }
     setAuthUser(user);
+    setSessions(loadUserSessions(user));
     setActiveView('explore');
     setToast({ message: `Selamat datang, ${user.name}!` });
   };
 
   const handleLogout = () => {
-    setAuthToken(null);
+    try {
+      localStorage.removeItem(AUTH_USER_KEY);
+    } catch {
+      // Ignore storage errors
+    }
     setAuthUser(null);
     setSessions(INITIAL_SESSIONS);
     setDetailMentor(null);
@@ -204,56 +248,16 @@ export default function App() {
     }, 60);
   };
 
-  const syncSessionPatch = (
-    sessionId: string,
-    patch: Partial<Pick<BookingSession, 'status' | 'summary' | 'review'>>
-  ) => {
-    if (!authToken) return;
-    fetch(`/api/sessions/${encodeURIComponent(sessionId)}`, {
-      method: 'PATCH',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${authToken}`,
-      },
-      body: JSON.stringify(patch),
-    }).catch(() => {
-      // Optimistic state already updated
-    });
-  };
-
-  const handleConfirmBooking = async (
+  const handleConfirmBooking = (
     payload: Omit<BookingSession, 'id' | 'createdAt' | 'status'>
   ) => {
-    const tempSession: BookingSession = {
+    const newSession: BookingSession = {
       ...payload,
       id: `ses-${Date.now()}`,
       status: 'upcoming',
       createdAt: new Date().toISOString(),
     };
-
-    if (authToken) {
-      try {
-        const res = await fetch('/api/sessions', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${authToken}`,
-          },
-          body: JSON.stringify(payload),
-        });
-        const data = (await res.json()) as { session?: BookingSession };
-        if (res.ok && data.session) {
-          setSessions((prev) => [data.session!, ...prev]);
-        } else {
-          setSessions((prev) => [tempSession, ...prev]);
-        }
-      } catch {
-        setSessions((prev) => [tempSession, ...prev]);
-      }
-    } else {
-      setSessions((prev) => [tempSession, ...prev]);
-    }
-
+    setSessions((prev) => [newSession, ...prev]);
     setBookingTarget(null);
     setDetailMentor(null);
     setToast({
@@ -277,7 +281,6 @@ export default function App() {
         return { ...s, status: 'completed', summary: nextSummary };
       })
     );
-    syncSessionPatch(sessionId, { status: 'completed', summary: nextSummary });
     setToast({
       message: targetMentor
         ? `Sesi selesai! Rangkuman arahan dari ${targetMentor.name} telah tersedia di Session Summary dan Anda kini dapat memberi penilaian.`
@@ -292,7 +295,6 @@ export default function App() {
     setSessions((prev) =>
       prev.map((s) => (s.id === session.id ? { ...s, summary } : s))
     );
-    syncSessionPatch(session.id, { summary });
     setToast({
       message: `Rangkuman sesi dari ${mentor.name} berhasil diterima dan disimpan di Session Summary.`,
     });
@@ -302,7 +304,6 @@ export default function App() {
     setSessions((prev) =>
       prev.map((s) => (s.id === sessionId ? { ...s, status: 'cancelled' } : s))
     );
-    syncSessionPatch(sessionId, { status: 'cancelled' });
     setToast({ message: 'Sesi telah dipindahkan ke Riwayat Sesi sebagai dibatalkan.' });
   };
 
@@ -310,29 +311,26 @@ export default function App() {
     setSessions((prev) =>
       prev.map((s) => (s.id === sessionId ? { ...s, summary } : s))
     );
-    syncSessionPatch(sessionId, { summary });
     setSummarySessionId(null);
     setToast({ message: 'Session Summary berhasil diperbarui dan dapat dibuka kembali kapan saja.' });
   };
 
   const handleToggleActionItem = (sessionId: string, actionId: string) => {
-    let updatedSummary: SessionSummary | undefined;
     setSessions((prev) =>
       prev.map((s) => {
         if (s.id !== sessionId || !s.summary) return s;
-        updatedSummary = {
-          ...s.summary,
-          actionItems: s.summary.actionItems.map((item) =>
-            item.id === actionId ? { ...item, done: !item.done } : item
-          ),
-          updatedAt: new Date().toISOString(),
+        return {
+          ...s,
+          summary: {
+            ...s.summary,
+            actionItems: s.summary.actionItems.map((item) =>
+              item.id === actionId ? { ...item, done: !item.done } : item
+            ),
+            updatedAt: new Date().toISOString(),
+          },
         };
-        return { ...s, summary: updatedSummary };
       })
     );
-    if (updatedSummary) {
-      syncSessionPatch(sessionId, { summary: updatedSummary });
-    }
   };
 
   const handleSubmitReview = (sessionId: string, review: ReviewItem) => {
@@ -340,7 +338,6 @@ export default function App() {
     setSessions((prev) =>
       prev.map((s) => (s.id === sessionId ? { ...s, review } : s))
     );
-    syncSessionPatch(sessionId, { review });
     setFeedbackSessionId(null);
     const mentorName = targetSession ? mentorsMap[targetSession.mentorId]?.name : 'praktisi';
     setToast({
@@ -365,7 +362,7 @@ export default function App() {
     ? mentorsMap[sampleReviewSession.mentorId]
     : null;
 
-  if (!authUser || !authToken) {
+  if (!authUser) {
     return <LoginView onAuthSuccess={handleAuthSuccess} />;
   }
 
